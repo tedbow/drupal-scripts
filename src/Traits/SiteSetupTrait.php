@@ -3,11 +3,18 @@
 namespace TedbowDrupalScripts\Traits;
 
 use Symfony\Component\Process\Process;
+use TedbowDrupalScripts\IssueRef;
+use TedbowDrupalScripts\ProjectConfig;
+use TedbowDrupalScripts\Settings;
+use TedbowDrupalScripts\SiteMeta;
 
 /**
  * Helpers for spinning up a Drupal dev site (ported from canvas_dev scripts).
  *
- * Expects the using class to provide $this->style (FunStyle/SymfonyStyle).
+ * Shared by site:setup (full build), site:template (build/refresh a
+ * template) and site:clone (APFS-clone a template). Expects the using class
+ * to provide $this->style (FunStyle/SymfonyStyle) and, for the MR helpers,
+ * to also use GitLabTrait.
  */
 trait SiteSetupTrait
 {
@@ -40,6 +47,253 @@ trait SiteSetupTrait
         }
         return true;
     }
+
+    /**
+     * Runs a command silently and returns its trimmed stdout ('' on failure).
+     */
+    protected function capture(string $cmd, ?string $cwd = null): string
+    {
+        $process = Process::fromShellCommandline($cmd, $cwd);
+        $process->setTimeout(null);
+        $process->run();
+        return trim($process->getOutput());
+    }
+
+    // -----------------------------------------------------------------------
+    // Paths.
+    // -----------------------------------------------------------------------
+
+    /**
+     * Root directory holding dev sites (settings.yml `sites_dir`, default ~/sites).
+     */
+    protected function sitesDir(): string
+    {
+        return rtrim(Settings::getSetting('sites_dir', ($_SERVER['HOME'] ?? getenv('HOME')) . '/sites'), '/');
+    }
+
+    protected function templatesDir(): string
+    {
+        return $this->sitesDir() . '/_templates';
+    }
+
+    /**
+     * Template directory name for a project + module branch, e.g. "canvas-1.x".
+     */
+    protected function templateName(string $project, string $branch): string
+    {
+        return $project . '-' . str_replace('/', '-', $branch);
+    }
+
+    protected function templateDir(string $name): string
+    {
+        return $this->templatesDir() . '/' . $name;
+    }
+
+    /**
+     * Resolves a site-dir argument to [absolute dir, site name].
+     *
+     * Accepts a bare name or "_templates/<name>". The site name (basename)
+     * doubles as the Valet host (<name>.test) and the PhpStorm module name.
+     *
+     * @throws \InvalidArgumentException
+     */
+    protected function resolveSiteDir(string $arg): array
+    {
+        $arg = trim($arg, '/');
+        if (!preg_match('~^(?:_templates/)?[a-zA-Z0-9_\-.]+$~', $arg) || str_contains($arg, '..')) {
+            throw new \InvalidArgumentException(
+                'Site dir must be a name made of letters, numbers, ".", "_" and "-", optionally under _templates/.'
+            );
+        }
+        return [$this->sitesDir() . '/' . $arg, basename($arg)];
+    }
+
+    protected function isUnderTemplates(string $dir): bool
+    {
+        $real = realpath($dir) ?: $dir;
+        return str_starts_with($real . '/', $this->templatesDir() . '/');
+    }
+
+    // -----------------------------------------------------------------------
+    // Merge request resolution + checkout.
+    // -----------------------------------------------------------------------
+
+    /**
+     * Resolves an issue or MR reference to the MR to check out.
+     *
+     * Requires GitLabTrait.
+     *
+     * @return array{sourceBranch: string, targetBranch: string, forkPath: string, canonicalPath: string, iid: string}|null
+     */
+    protected function resolveMrSelection(IssueRef $ref, string $canonicalPath): ?array
+    {
+        if ($ref->mrIid !== null) {
+            $mr = $this->getMergeRequest($canonicalPath, $ref->mrIid);
+            $fork = $this->getProjectById($mr['source_project_id']);
+            return [
+                'sourceBranch'  => $mr['source_branch'],
+                'targetBranch'  => $mr['target_branch'],
+                'forkPath'      => $fork['path_with_namespace'],
+                'canonicalPath' => $canonicalPath,
+                'iid'           => (string) $mr['iid'],
+            ];
+        }
+
+        // GitLab-native issues: the related_merge_requests endpoint finds MRs
+        // even when the source fork is not named <project>-<issue> (multi-issue
+        // forks are common).
+        if ($ref->source === IssueRef::SOURCE_GITLAB && $ref->projectPath) {
+            try {
+                $mrs = $this->getGitLabRelatedMrs($ref->host ?? 'git.drupalcode.org', $ref->projectPath, $ref->number, false);
+            } catch (\Exception $e) {
+                $mrs = [];
+            }
+            $selected = $this->chooseOpenMr($mrs, "issue {$ref->number}");
+            if ($selected) {
+                $fork = $this->getProjectById($selected['source_project_id']);
+                return [
+                    'sourceBranch'  => $selected['source_branch'],
+                    'targetBranch'  => $selected['target_branch'],
+                    'forkPath'      => $fork['path_with_namespace'],
+                    'canonicalPath' => $canonicalPath,
+                    'iid'           => (string) $selected['iid'],
+                ];
+            }
+        }
+
+        // Drupal.org issues (and GitLab issues with no related MRs): find the
+        // issue fork by its <project>-<issue> naming convention.
+        $forkInfo = $this->getProjectInfo($ref->number, basename($canonicalPath));
+        if (!$forkInfo) {
+            throw new \RuntimeException("No merge requests or issue fork found for issue {$ref->number}");
+        }
+        $resolvedCanonical = $this->getCanonicalProjectPath($forkInfo, $ref);
+        $mrs = $this->getProjectMrs((string) $forkInfo['id'], false, $resolvedCanonical);
+        $selected = $this->chooseOpenMr($mrs, "issue {$ref->number}");
+        if (!$selected) {
+            return null;
+        }
+        return [
+            'sourceBranch'  => $selected['source_branch'],
+            'targetBranch'  => $selected['target_branch'],
+            'forkPath'      => $forkInfo['path_with_namespace'],
+            'canonicalPath' => $resolvedCanonical,
+            'iid'           => (string) $selected['iid'],
+        ];
+    }
+
+    /**
+     * Adds the issue-fork remote (if missing), fetches the MR branch and
+     * checks it out, tracking the fork.
+     */
+    protected function checkoutMrBranch(string $moduleDir, array $mr): void
+    {
+        $remoteName = basename($mr['forkPath']);
+        $branch = $mr['sourceBranch'];
+        if ($this->capture(sprintf('git remote get-url %s 2>/dev/null', escapeshellarg($remoteName)), $moduleDir) === '') {
+            $this->runLive(sprintf(
+                'git remote add %s %s',
+                escapeshellarg($remoteName),
+                escapeshellarg("git@git.drupal.org:{$mr['forkPath']}.git")
+            ), $moduleDir);
+        }
+        $this->runLive(sprintf('git fetch %s %s', escapeshellarg($remoteName), escapeshellarg($branch)), $moduleDir);
+
+        $hasLocal = $this->capture(sprintf('git branch --list %s', escapeshellarg($branch)), $moduleDir) !== '';
+        if ($hasLocal) {
+            $this->runLive(sprintf('git checkout %s', escapeshellarg($branch)), $moduleDir);
+            $this->runLiveWarn(sprintf('git merge --ff-only %s', escapeshellarg("$remoteName/$branch")), $moduleDir);
+        } else {
+            $this->runLive(sprintf(
+                'git checkout -b %s --track %s',
+                escapeshellarg($branch),
+                escapeshellarg("$remoteName/$branch")
+            ), $moduleDir);
+        }
+    }
+
+    protected function gitHead(string $repoDir): string
+    {
+        return $this->capture('git rev-parse HEAD', $repoDir);
+    }
+
+    /**
+     * Paths HEAD changed relative to where it branched off $fromSha.
+     *
+     * Diffs from the merge-base, not from $fromSha itself: an MR branch that
+     * is behind the template tip would otherwise report every upstream
+     * change (hundreds of files, often composer.json) as its own.
+     *
+     * @return string[]
+     */
+    protected function changedPaths(string $repoDir, string $fromSha): array
+    {
+        if ($fromSha === '') {
+            return [];
+        }
+        $base = $this->capture(sprintf('git merge-base %s HEAD', escapeshellarg($fromSha)), $repoDir) ?: $fromSha;
+        $out = $this->capture(sprintf('git diff --name-only %s..HEAD', escapeshellarg($base)), $repoDir);
+        return $out === '' ? [] : explode("\n", $out);
+    }
+
+    /**
+     * Paths that differ between two commits, regardless of history (used for
+     * build artefacts, where a branch *behind* the template is just as stale
+     * as one ahead of it).
+     *
+     * @return string[]
+     */
+    protected function diffPaths(string $repoDir, string $fromSha, string $toSha = 'HEAD'): array
+    {
+        if ($fromSha === '') {
+            return [];
+        }
+        $out = $this->capture(sprintf('git diff --name-only %s %s', escapeshellarg($fromSha), escapeshellarg($toSha)), $repoDir);
+        return $out === '' ? [] : explode("\n", $out);
+    }
+
+    protected static function touchesComposer(array $paths): bool
+    {
+        foreach ($paths as $path) {
+            if (in_array($path, ['composer.json', 'composer.lock'], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * npm dependency manifests changed: node_modules must be reinstalled.
+     */
+    protected static function touchesNpmDeps(array $paths): bool
+    {
+        foreach ($paths as $path) {
+            if (preg_match('~(^|/)package(-lock)?\.json$~', $path)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Frontend sources or manifests changed: assets must be rebuilt.
+     */
+    protected static function touchesFrontend(array $paths): bool
+    {
+        if (self::touchesNpmDeps($paths)) {
+            return true;
+        }
+        foreach ($paths as $path) {
+            if (preg_match('~^ui/|^packages/~', $path)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Build steps.
+    // -----------------------------------------------------------------------
 
     /**
      * Detects the Drupal core version a project's CI targets by parsing the
@@ -209,11 +463,151 @@ trait SiteSetupTrait
     }
 
     /**
+     * Installs the module's dev dependencies using the project's overrides.
+     */
+    protected function installProjectDevDeps(string $siteDir, string $moduleDir, string $project, string $drupalVersion): void
+    {
+        $overrides = ProjectConfig::overrides($project);
+        $this->installDevDeps(
+            $siteDir,
+            $moduleDir,
+            $drupalVersion,
+            $overrides['split_dev_deps'] ?? false,
+            $overrides['extra_dev_requires'] ?? []
+        );
+    }
+
+    /**
      * COMPOSER_ROOT_VERSION requires semver — "11.3.x" → "11.3.0".
      */
     protected static function composerRootVersion(string $drupalVersion): string
     {
         return preg_replace('/\.x$/', '.0', $drupalVersion);
+    }
+
+    /**
+     * drush si on sqlite, test-module discovery, phpunit.xml, enable module.
+     *
+     * Safe to run on an already-installed site: drush si -y drops and
+     * recreates the tables.
+     */
+    protected function installSite(string $siteDir, string $siteName, string $project, string $siteTitle): void
+    {
+        $this->scaffoldSettings($siteDir);
+
+        $this->style->section('Installing Drupal...');
+        $this->runLive(sprintf(
+            'vendor/bin/drush si --db-url=%s --site-name=%s --account-name=admin --account-pass=admin -y',
+            escapeshellarg('sqlite://sites/default/files/.ht.sqlite'),
+            escapeshellarg($siteTitle)
+        ), $siteDir);
+
+        // Required for hidden test modules to be discoverable.
+        $this->appendSettingsLine($siteDir, "\$settings['extension_discovery_scan_tests'] = TRUE;");
+
+        $this->style->section('Writing core/phpunit.xml for functional tests...');
+        $this->writePhpUnitXml($siteDir, $siteName);
+
+        $this->style->section("Enabling $project...");
+        $this->runLiveWarn("vendor/bin/drush en $project -y", $siteDir);
+    }
+
+    /**
+     * Returns "npm run build" when the module has a package.json build script.
+     */
+    protected function detectNpmBuild(string $moduleDir): ?string
+    {
+        $packageFile = $moduleDir . '/package.json';
+        if (!file_exists($packageFile)) {
+            return null;
+        }
+        $package = json_decode(file_get_contents($packageFile), true);
+        return isset($package['scripts']['build']) ? 'npm run build' : null;
+    }
+
+    /**
+     * npm install + the project's build command (canvas: workspace build;
+     * generic: only when package.json defines a build script).
+     *
+     * Returns false when the module has no frontend build.
+     */
+    protected function buildFrontend(string $moduleDir, string $project, string $npmMode = 'ci'): bool
+    {
+        $npmBuild = ProjectConfig::overrides($project)['npm_build'] ?? $this->detectNpmBuild($moduleDir);
+        if (!$npmBuild) {
+            return false;
+        }
+        if ($npmMode === 'ci') {
+            // Clean install from the lock file (what CI does). Rewrites all of
+            // node_modules, so clones avoid it.
+            $this->style->section('Installing JS dependencies (npm ci)...');
+            $this->runLiveWarn(file_exists("$moduleDir/package-lock.json") ? 'npm ci' : 'npm install', $moduleDir);
+        } elseif ($npmMode === 'install') {
+            // Delta install on top of the existing node_modules: only packages
+            // whose locked version differs are touched. npm may rewrite the
+            // lock; revert that so the tree stays clean for later checkouts.
+            $this->style->section('Updating JS dependencies (npm install)...');
+            $this->runLiveWarn('npm install', $moduleDir);
+            $this->runLiveWarn('git checkout -- package.json package-lock.json 2>/dev/null || true', $moduleDir);
+        }
+        $this->style->section('Building frontend...');
+        $this->runLiveWarn($npmBuild, $moduleDir);
+        return true;
+    }
+
+    /**
+     * Prints (and optionally opens) a one-time login link.
+     */
+    protected function printLogin(string $siteDir, string $siteName, bool $open): void
+    {
+        $siteUrl = "http://$siteName.test/";
+        // --no-browser: drush uli opens the browser by default; we open it
+        // ourselves so the URL is also printed.
+        $loginUrl = $this->capture(sprintf(
+            'vendor/bin/drush uli --uri=%s --no-browser 2>/dev/null',
+            escapeshellarg($siteUrl)
+        ), $siteDir);
+        if ($loginUrl) {
+            $this->style->info("One-time login: $loginUrl");
+            if ($open) {
+                $this->runLiveWarn(sprintf('open %s', escapeshellarg($loginUrl)));
+            }
+        }
+    }
+
+    /**
+     * composer require -W can re-resolve drupal/core from the dist package to
+     * the core/ path repository and delete core/ while doing so. Restore it
+     * from the template when that happens.
+     */
+    protected function ensureCoreIntact(string $siteDir, string $templateDir): void
+    {
+        if (file_exists("$siteDir/core/lib/Drupal.php")) {
+            return;
+        }
+        $this->style->warning('composer removed core/ — restoring it from the template.');
+        $this->runLiveWarn(sprintf('rm -rf %s', escapeshellarg("$siteDir/core")));
+        $this->runLive(sprintf('cp -c -R %s %s', escapeshellarg("$templateDir/core"), escapeshellarg("$siteDir/core")));
+        $this->runLiveWarn('composer dump-autoload', $siteDir);
+    }
+
+    /**
+     * Deletes a site directory. drush si leaves sites/default read-only, so a
+     * plain rm -rf fails halfway; make everything writable first.
+     */
+    protected function removeSiteDir(string $siteDir): void
+    {
+        $this->runLiveWarn(sprintf('chmod -R u+w %s', escapeshellarg($siteDir)));
+        $this->runLive(sprintf('rm -rf %s', escapeshellarg($siteDir)));
+    }
+
+    /**
+     * Writes .site-meta.json (merging over any existing values).
+     */
+    protected function writeSiteMeta(string $siteDir, array $meta): void
+    {
+        SiteMeta::write($siteDir, $meta);
+        $this->style->info('Wrote ' . SiteMeta::FILE);
     }
 
     protected function writePhpUnitXml(string $siteDir, string $siteName): void

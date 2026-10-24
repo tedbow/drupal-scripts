@@ -27,3 +27,42 @@ This Symfony console is intended run checks on Drupal core development to make d
 * checker:cspell : Runs cspell
 * checker:phpunit : Runs phpunit test for changed tests. All unit tests for changed modules
 * checker:core : Runs commit-code-check.sh
+
+## Dev sites (`site:*`)
+
+Sites live under `sites_dir` (settings.yml, default `~/sites`) and are served by
+Valet as `<folder>.test`. Every site built by these commands carries a
+`.site-meta.json` (project, branch, issue URL, MR, template, Drupal version) so
+tooling can identify it without parsing folder names.
+
+* `site:setup <dir> [--issue-url=URL|--branch=B] [--project=canvas]` — full build:
+  shallow core clone at the version the module's CI targets, composer install,
+  module clone, dev deps, drush si (sqlite), `core/phpunit.xml`, npm build.
+  Slow (minutes, ~1 GB). Use it for templates and unusual setups.
+* `site:template build|list|refresh` — templates are ordinary sites built by
+  `site:setup` into `_templates/<project>-<branch>` (e.g. `_templates/canvas-1.x`).
+  `refresh` pulls the module branch, redoes composer/npm only if those files
+  changed, and reinstalls. Existing clones are never touched. A core version
+  bump means building a new template.
+* `site:clone <dir> [--issue-url=URL|--branch=B] [--template=NAME] [--no-install]` —
+  the fast path: `cp -c -R` APFS-clones the matching template (real, independent
+  files; data blocks shared copy-on-write, so a clone costs only what changes),
+  checks out the MR branch from the issue fork, reruns composer/npm only if the
+  branch touched them, rewrites `core/phpunit.xml` and the PhpStorm `.iml` for
+  the new name, and runs a fresh `drush si`. `--no-install` keeps the template's
+  database (`drush cr` only) for "reproduce on HEAD" sites. If the template is
+  missing it offers to build it.
+* `site:gc [--format=md|json] [--only F]... [--delete F]...` — report for every
+  site: its issue(s) (from meta, the folder name and the checked-out branch),
+  open/closed state (GitLab first for drupalcode projects, then drupal.org),
+  and local-only work (commits on no remote, stashes, dirty files). Verdicts:
+  `delete-safe`, `closed-has-local-work`, `open`, `unknown`. `--delete` only
+  removes folders whose verdict is `delete-safe`, after confirmation.
+
+Measured on canvas-1.x (172k files, 1.6 GB of them in `node_modules`): the
+`cp -c` step takes ~45 s (APFS clones per file, so file count dominates), a
+`--no-install` clone of HEAD is ready in ~55 s / ~70 MB of new disk, and an MR
+clone with a fresh install is ~75 s. When the MR's `package-lock.json` differs
+from the template a delta `npm install` adds ~15 s and whatever the changed
+packages weigh (~700 MB for a branch far behind 1.x, near zero for a fresh
+branch); `site:template refresh` keeps that delta small.
