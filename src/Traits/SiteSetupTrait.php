@@ -488,8 +488,12 @@ trait SiteSetupTrait
 
         if (!empty($otherPackages)) {
             $this->style->info('Installing module Drupal dependencies...');
+            // No -W here: with all transitive updates allowed, composer
+            // re-resolves drupal/core from the locked packagist dist to the
+            // core/ path repository, and uninstalling the dist package
+            // deletes core/ (same reason as site:setup's extra modules).
             $this->runLive(sprintf(
-                'composer require %s --dev --no-interaction -W',
+                'composer require %s --dev --no-interaction',
                 implode(' ', $otherPackages)
             ), $siteDir, $env);
         }
@@ -517,6 +521,7 @@ trait SiteSetupTrait
     protected function installProjectDevDeps(string $siteDir, string $moduleDir, string $project, string $drupalVersion): void
     {
         $overrides = ProjectConfig::overrides($project);
+        $this->allowComposerPlugins($siteDir, $overrides['allow_plugins'] ?? []);
         $this->installDevDeps(
             $siteDir,
             $moduleDir,
@@ -524,6 +529,26 @@ trait SiteSetupTrait
             $overrides['split_dev_deps'] ?? false,
             $overrides['extra_dev_requires'] ?? []
         );
+    }
+
+    /**
+     * Adds Composer plugins to the site root's `config.allow-plugins`.
+     *
+     * A plugin the root does not list makes `composer require
+     * --no-interaction` fail outright, taking the whole dev dependency
+     * install with it. Idempotent.
+     *
+     * @param string[] $plugins
+     */
+    protected function allowComposerPlugins(string $siteDir, array $plugins): void
+    {
+        foreach ($plugins as $plugin) {
+            // --no-plugins: editing the config must not load plugins itself.
+            $this->runLive(sprintf(
+                'composer config --no-plugins %s true',
+                escapeshellarg("allow-plugins.$plugin")
+            ), $siteDir);
+        }
     }
 
     /**

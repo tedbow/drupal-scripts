@@ -22,6 +22,11 @@ final class ProjectConfig
             // drupal/coder:^8.3 pins phpcs 3.x — canvas's phpcs config
             // references sniffs that coder 9.x (phpcs 4.x) dropped.
             'extra_dev_requires' => ['drupal/coder' => '^8.3'],
+            // Composer plugins in the module's require-dev. The site root
+            // must allow them, or a non-interactive `composer require` exits
+            // 1. drupal-lenient only acts when CI sets DRUPAL_LENIENT (the
+            // Drupal 12 job), so allowing it changes nothing on 11.x sites.
+            'allow_plugins'      => ['mglaman/composer-drupal-lenient'],
             // The root build script runs Turborepo, which builds the
             // workspaces the ui workspace depends on first (json-render,
             // headless, ...). Do not list workspaces here: the list goes stale.
