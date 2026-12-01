@@ -212,6 +212,55 @@ trait SiteSetupTrait
         }
     }
 
+    /**
+     * Git hooks that run hooks/site-deps-check in a module checkout.
+     *
+     * post-merge covers pull and merge, post-checkout a branch switch, and
+     * post-rewrite a rebase.
+     */
+    protected const DEPS_HOOKS = ['post-merge', 'post-checkout', 'post-rewrite'];
+
+    /**
+     * Symlinks the warn-only dev dependency hook into a module's git hooks.
+     *
+     * Idempotent. A hook that exists and is not this link is left alone, with
+     * a warning. APFS clones keep the links, so a template passes them on.
+     *
+     * @see \TedbowDrupalScripts\DevDepsDrift
+     */
+    protected function installDepsHooks(string $moduleDir): void
+    {
+        $source = dirname(__DIR__, 2) . '/hooks/site-deps-check';
+        // Ask git: .git is a file, not a directory, in a linked worktree.
+        $hooksDir = $this->capture('git rev-parse --git-path hooks', $moduleDir);
+        if ($hooksDir === '' || !is_file($source)) {
+            $this->style->warning("Could not install the dev dependency hooks in $moduleDir.");
+            return;
+        }
+        if (!str_starts_with($hooksDir, '/')) {
+            $hooksDir = "$moduleDir/$hooksDir";
+        }
+        if (!is_dir($hooksDir)) {
+            mkdir($hooksDir, 0755, true);
+        }
+        $installed = 0;
+        foreach (self::DEPS_HOOKS as $name) {
+            $link = "$hooksDir/$name";
+            if (is_link($link) && readlink($link) === $source) {
+                continue;
+            }
+            if (file_exists($link) || is_link($link)) {
+                $this->style->warning("$link exists and is not the dev dependency hook; left as is.");
+                continue;
+            }
+            symlink($source, $link);
+            $installed++;
+        }
+        if ($installed) {
+            $this->style->info("Installed $installed dev dependency hook(s) in $hooksDir");
+        }
+    }
+
     protected function gitHead(string $repoDir): string
     {
         return $this->capture('git rev-parse HEAD', $repoDir);

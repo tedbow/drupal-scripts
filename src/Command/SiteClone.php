@@ -230,6 +230,10 @@ class SiteClone extends CommandBase
             $this->buildFrontend($moduleDir, $project, $npmMode);
         }
 
+        // The clone inherits the template's hooks; this covers a template
+        // built before they existed.
+        $this->installDepsHooks($moduleDir);
+
         // -------------------------------------------------------------------
         // Give the clone its own identity.
         // -------------------------------------------------------------------

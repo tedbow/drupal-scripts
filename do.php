@@ -24,6 +24,7 @@ use TedbowDrupalScripts\Command\SeleniumServer;
 use TedbowDrupalScripts\Command\SiteClone;
 use TedbowDrupalScripts\Command\SiteGc;
 use TedbowDrupalScripts\Command\SiteSetup;
+use TedbowDrupalScripts\Command\SiteSync;
 use TedbowDrupalScripts\Command\SiteTemplate;
 use TedbowDrupalScripts\Command\XdebugOn;
 use TedbowDrupalScripts\ScriptApplication;
@@ -50,6 +51,7 @@ $app->add(new SiteSetup());
 $app->add(new SiteTemplate());
 $app->add(new SiteClone());
 $app->add(new SiteGc());
+$app->add(new SiteSync());
 
 // Add the checker commands in the order they should run.
 $app->add(new NitChecker());

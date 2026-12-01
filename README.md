@@ -52,6 +52,24 @@ tooling can identify it without parsing folder names.
   the new name, and runs a fresh `drush si`. `--no-install` keeps the template's
   database (`drush cr` only) for "reproduce on HEAD" sites. If the template is
   missing it offers to build it.
+* `site:sync [<dir>] [--check] [--all] [--install-hooks]` — `site:setup` and
+  `site:clone` install the module's `require-dev` once; a later pull, merge or
+  rebase that changes the module's `composer.json` leaves the site on the old
+  packages (symptom: PHPStan cannot boot). `site:sync` compares each module
+  `require-dev` constraint with the site root `composer.json` and, when they
+  differ, reruns the same dev dependency install as `site:clone`. Without
+  `<dir>` it uses the site the current directory is in. `--check` only reports
+  (exit 1 on drift); `--all --check` reports every site and template. `--all`
+  never runs composer.
+
+  Warn-only git hooks tell you when to run it: `site:setup`, `site:clone`,
+  `site:template refresh` and `site:sync` symlink `hooks/site-deps-check` as
+  `post-merge`, `post-checkout` and `post-rewrite` in the module's
+  `.git/hooks`. The hook prints the drifted packages and the `site:sync`
+  command; it never blocks git and never installs. APFS clones keep the
+  links, so a template passes them on. `site:sync --all --install-hooks` adds
+  them to sites built before the hooks existed. The links hold the absolute
+  path of this repository: rerun that command if the repository moves.
 * `site:gc [--format=md|json] [--only F]... [--delete F]...` — report for every
   site: its issue(s) (from meta, the folder name and the checked-out branch),
   open/closed state (GitLab first for drupalcode projects, then drupal.org),

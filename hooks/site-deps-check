@@ -1,0 +1,51 @@
+#!/usr/bin/env php
+<?php
+/**
+ * Git hook: warns when a dev site's composer packages no longer match the
+ * module's dev requirements. Never blocks and never installs anything.
+ *
+ * site:setup, site:clone and site:sync symlink this one file as post-merge,
+ * post-checkout and post-rewrite in the module's .git/hooks, so a change here
+ * reaches every site. The comparison lives in DevDepsDrift.
+ *
+ * @see \TedbowDrupalScripts\DevDepsDrift
+ * @see \TedbowDrupalScripts\Command\SiteSync
+ */
+
+use TedbowDrupalScripts\DevDepsDrift;
+use TedbowDrupalScripts\SiteMeta;
+
+// A hook must not break git: any failure here ends silently with success.
+try {
+    // post-checkout gets <old> <new> <flag>; flag 0 is a file checkout, which
+    // cannot change the branch's composer.json requirements.
+    if (basename($argv[0]) === 'post-checkout' && ($argv[3] ?? '1') === '0') {
+        exit(0);
+    }
+    // __DIR__ is the real location, not the .git/hooks symlink.
+    require_once dirname(__DIR__) . '/vendor/autoload.php';
+
+    $siteDir = DevDepsDrift::findSiteDir((string) getcwd());
+    $project = $siteDir ? (SiteMeta::read($siteDir)['project'] ?? null) : null;
+    if (!$siteDir || !$project) {
+        exit(0);
+    }
+    $drift = DevDepsDrift::drift($siteDir, $project);
+    if ($drift) {
+        $lines = DevDepsDrift::describe($drift);
+        $shown = array_slice($lines, 0, 5);
+        if (count($lines) > count($shown)) {
+            $shown[] = sprintf('... and %d more', count($lines) - count($shown));
+        }
+        fwrite(STDERR, sprintf(
+            "\n⚠️  %s dev dependencies changed; this site's composer packages are out of date:\n   %s\n   Run: php %s site:sync %s\n\n",
+            $project,
+            implode("\n   ", $shown),
+            dirname(__DIR__) . '/do.php',
+            basename($siteDir)
+        ));
+    }
+} catch (\Throwable $e) {
+    // Swallowed on purpose.
+}
+exit(0);

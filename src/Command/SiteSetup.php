@@ -197,6 +197,9 @@ class SiteSetup extends CommandBase
             $this->runLive(sprintf('git checkout %s', escapeshellarg($branch)), $moduleDir);
         }
 
+        // Warn-only hooks: clones of a template inherit them.
+        $this->installDepsHooks($moduleDir);
+
         // -------------------------------------------------------------------
         // Composer: install core deps, pin symfony, require drush.
         // -------------------------------------------------------------------

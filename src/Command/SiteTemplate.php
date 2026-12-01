@@ -225,6 +225,8 @@ class SiteTemplate extends CommandBase
             $this->buildFrontend($moduleDir, $project, ($before === '' || self::touchesNpmDeps($changed)) ? 'ci' : 'none');
         }
 
+        $this->installDepsHooks($moduleDir);
+
         $this->installSite($dir, $name, $project, "Template $name");
 
         $this->writeSiteMeta($dir, [
