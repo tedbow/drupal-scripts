@@ -10,6 +10,7 @@ use Symfony\Component\Console\Output\OutputInterface;
 use TedbowDrupalScripts\IssueRef;
 use TedbowDrupalScripts\ProjectConfig;
 use TedbowDrupalScripts\SiteMeta;
+use TedbowDrupalScripts\Traits\CoreSiteTrait;
 use TedbowDrupalScripts\Traits\GitLabTrait;
 use TedbowDrupalScripts\Traits\SiteSetupTrait;
 
@@ -25,6 +26,7 @@ use TedbowDrupalScripts\Traits\SiteSetupTrait;
  */
 class SiteClone extends CommandBase
 {
+    use CoreSiteTrait;
     use GitLabTrait;
     use SiteSetupTrait;
 
@@ -37,7 +39,7 @@ class SiteClone extends CommandBase
         parent::configure();
         $this->setDescription('Create a dev site in seconds by APFS-cloning a template (see site:template)');
         $this->addArgument('site-dir', InputArgument::REQUIRED, 'Directory name for the new site (created under sites_dir)');
-        $this->addOption('project', null, InputOption::VALUE_REQUIRED, 'Contrib project machine name', 'canvas');
+        $this->addOption('project', null, InputOption::VALUE_REQUIRED, 'Contrib project machine name, or "drupal" for core itself', 'canvas');
         $this->addOption('issue-url', null, InputOption::VALUE_REQUIRED, 'Issue URL or MR URL — checks out the matching MR branch');
         $this->addOption('branch', null, InputOption::VALUE_REQUIRED, 'Module branch to checkout (default: the template branch)');
         $this->addOption('template', null, InputOption::VALUE_REQUIRED, 'Template name (default: <project>-<MR target branch>)');
@@ -115,6 +117,19 @@ class SiteClone extends CommandBase
             }
         }
 
+        // Core sites need the directory prefix that routes them to the core
+        // PHP version; the project is only known once the issue is resolved.
+        $isCore = ProjectConfig::isCore($project);
+        if ($isCore && $this->coreSiteName($siteName) !== $siteName) {
+            $siteName = $this->coreSiteName($siteName);
+            $siteDir = dirname($siteDir) . '/' . $siteName;
+            $this->style->info("Core site: using directory '$siteName' (prefix '{$this->coreSitePrefix()}' selects the core PHP version).");
+            if (is_dir($siteDir)) {
+                $this->style->error("Directory already exists: $siteDir");
+                return self::FAILURE;
+            }
+        }
+
         // -------------------------------------------------------------------
         // Pick the template.
         // -------------------------------------------------------------------
@@ -153,6 +168,15 @@ class SiteClone extends CommandBase
         $templateMeta = SiteMeta::read($templateDir) ?? [];
         $templateBranch = $templateMeta['branch'] ?? $targetBranch;
         $drupalVersion = $templateMeta['drupal_version'] ?? null;
+
+        if ($isCore) {
+            try {
+                return $this->cloneCore($input, $siteDir, $siteName, $templateName, $templateDir, $templateBranch, $targetBranch, $mrSelection, $issueUrl);
+            } catch (\RuntimeException $e) {
+                $this->style->error($e->getMessage());
+                return self::FAILURE;
+            }
+        }
         $moduleDir = "$siteDir/modules/contrib/$project";
 
         // Branch to end up on.
@@ -272,6 +296,112 @@ class SiteClone extends CommandBase
         $this->printLogin($siteDir, $siteName, !$input->getOption('no-open'));
         $this->style->info("Site:   http://$siteName.test/");
         $this->style->info("Module: $moduleDir");
+        return self::SUCCESS;
+    }
+
+    /**
+     * Clones a Drupal core template: the site directory is the checkout.
+     */
+    private function cloneCore(
+        InputInterface $input,
+        string $siteDir,
+        string $siteName,
+        string $templateName,
+        string $templateDir,
+        string $templateBranch,
+        string $targetBranch,
+        ?array $mrSelection,
+        ?string $issueUrl
+    ): int {
+        $branch = $mrSelection ? $mrSelection['sourceBranch'] : ($input->getOption('branch') ?? $templateBranch);
+        $php = $this->corePhp();
+
+        $this->style->info('Project        : drupal (core)');
+        $this->style->info("Template       : $templateName");
+        $this->style->info("Branch         : $branch" . ($mrSelection ? " (MR !{$mrSelection['iid']})" : ''));
+        $this->style->info("PHP            : $php");
+        $this->style->info("Site dir       : $siteDir");
+
+        $started = microtime(true);
+
+        $this->style->section('Cloning template (cp -c)...');
+        $this->runLive(sprintf('cp -c -R %s %s', escapeshellarg($templateDir), escapeshellarg($siteDir)));
+        foreach (['core', 'vendor', '.git'] as $expected) {
+            if (!is_dir("$siteDir/$expected")) {
+                $this->style->error("Clone is missing $expected — is the template complete?");
+                return self::FAILURE;
+            }
+        }
+        @unlink(SiteMeta::path($siteDir));
+        $this->style->info(sprintf('Cloned in %.1fs', microtime(true) - $started));
+
+        // A fresh clone holds no user work: drop tracked-file drift from the
+        // template build so the checkout succeeds.
+        $templateHead = $this->gitHead($siteDir);
+        $drift = $this->capture('git status --porcelain --untracked-files=no', $siteDir);
+        if ($drift !== '') {
+            $this->style->info("Discarding template build drift:\n$drift");
+            $this->runLive('git checkout -- .', $siteDir);
+        }
+        $this->writeCoreGitExcludes($siteDir);
+
+        if ($mrSelection) {
+            $this->style->section("Checking out MR !{$mrSelection['iid']} ($branch)...");
+            $this->checkoutMrBranch($siteDir, $mrSelection);
+        } elseif ($branch !== $templateBranch) {
+            $this->style->section("Checking out $branch...");
+            $this->runLive(sprintf('git fetch origin %s', escapeshellarg($branch)), $siteDir);
+            $this->runLive(sprintf('git checkout %s', escapeshellarg($branch)), $siteDir);
+        } else {
+            $this->style->section("Updating $branch...");
+            $this->runLiveWarn('git pull --ff-only', $siteDir);
+        }
+
+        // vendor/ must match this branch, whether it is ahead of or behind
+        // the template.
+        $stale = $this->diffPaths($siteDir, $templateHead);
+        $this->style->info(sprintf('%d files differ from the template.', count($stale)));
+        if (self::touchesCoreComposer($stale)) {
+            $this->style->section('Composer manifests differ from template — reinstalling...');
+            $this->coreComposerInstall($siteDir);
+        }
+        if (array_intersect($stale, ['core/package.json', 'core/yarn.lock'])) {
+            $this->style->warning('core/package.json or core/yarn.lock differ from the template: run `yarn install` in core/ before JS work.');
+        }
+
+        $this->renameIdeaProject($siteDir, basename($templateDir), $siteName);
+
+        $siteTitle = $input->getOption('site-name') ?? "Core Dev:$siteName";
+        if ($input->getOption('no-install')) {
+            $this->style->section('Keeping template database; clearing caches...');
+            $this->writePhpUnitXml($siteDir, $siteName);
+            $this->coreCacheRebuild($siteDir);
+        } else {
+            $this->installCoreSite($siteDir, $siteName, $siteTitle);
+        }
+
+        $this->writeSiteMeta($siteDir, [
+            'role'           => 'site',
+            'project'        => 'drupal',
+            'canonical_path' => 'project/drupal',
+            'branch'         => $branch,
+            'target_branch'  => $targetBranch,
+            'issue_url'      => $issueUrl,
+            'mr_iid'         => $mrSelection['iid'] ?? null,
+            'fork_path'      => $mrSelection['forkPath'] ?? null,
+            'drupal_version' => $targetBranch,
+            'template'       => $templateName,
+            'template_head'  => $templateHead,
+            'module_head'    => $this->gitHead($siteDir),
+            'installed'      => !$input->getOption('no-install'),
+            'built_by'       => 'site:clone',
+        ] + $this->coreSiteMeta($siteDir));
+
+        $this->style->success(sprintf('Core site ready in %.0fs!', microtime(true) - $started));
+        $this->printCoreLogin($siteDir, $siteName, !$input->getOption('no-open'));
+        $this->style->info("Site: http://$siteName.test/");
+        $this->style->info("Repo: $siteDir");
+        $this->style->info("PHP:  $php (use it for composer, phpunit and vendor/bin/dr)");
         return self::SUCCESS;
     }
 

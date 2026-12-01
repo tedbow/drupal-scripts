@@ -84,3 +84,33 @@ clone with a fresh install is ~75 s. When the MR's `package-lock.json` differs
 from the template a delta `npm install` adds ~15 s and whatever the changed
 packages weigh (~700 MB for a branch far behind 1.x, near zero for a fresh
 branch); `site:template refresh` keeps that delta small.
+
+### Drupal core sites
+
+When the project is `drupal` (from `--project=drupal` or a core issue URL),
+`site:template` and `site:clone` treat core itself as the project:
+
+```
+do.php site:template build --project=drupal --branch=main   # once, ~1 minute
+do.php site:clone 3641952-security-coverage --issue-url=https://www.drupal.org/project/drupal/issues/3641952
+```
+
+* The site directory is the git checkout: a full (never shallow) clone of the
+  core branch, with the MR branch checked out in the site root. There is no
+  `modules/contrib/<project>` clone, no Drush and no npm build.
+* Every CLI step runs under the PHP binary in settings.yml `core_php`
+  (default `/opt/homebrew/opt/php@8.5/bin/php`): core `main` needs PHP >= 8.5.
+* The directory name gets the settings.yml `core_site_prefix` (default
+  `core-`) if it lacks it. The web server must route `core-*.test` to a PHP-FPM
+  pool of the same PHP version; other sites keep the default PHP.
+* Drupal is installed on sqlite with core's own CLI (`vendor/bin/dr install`,
+  or `core/scripts/drupal install` before `dr` existed), as `admin` / `admin`.
+  The login link comes from `dr user:login`.
+* `vendor/` is reinstalled only when `composer.json`, `composer.lock` or
+  `core/composer.json` differ from the template.
+* Build output is listed in `.git/info/exclude`, so `git status` stays clean.
+* `.site-meta.json` gets `core_site: true`, `repo_dir: "."`, `php` (the binary
+  to use for composer, phpunit and `dr`) and `cli`. Read these instead of
+  assuming the contrib layout.
+* `site:sync` has nothing to do for a core site and says so; `site:gc` works
+  unchanged because it already inspects the site root repository.

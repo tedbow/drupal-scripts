@@ -9,3 +9,9 @@ top_dir: "/Users/user.name/sites"
 sites_dir: "/Users/user.name/sites"
 remotes_ignore:
   - 'github'
+# Drupal core sites (site:clone / site:template with project "drupal").
+# PHP binary used for every CLI step; core `main` needs PHP >= 8.5.
+core_php: "/opt/homebrew/opt/php@8.5/bin/php"
+# Directory-name prefix for core sites. The web server must route
+# <prefix>*.test to a PHP-FPM pool running the same PHP version.
+core_site_prefix: "core-"

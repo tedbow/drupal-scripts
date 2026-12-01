@@ -9,6 +9,7 @@ use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use TedbowDrupalScripts\ProjectConfig;
 use TedbowDrupalScripts\SiteMeta;
+use TedbowDrupalScripts\Traits\CoreSiteTrait;
 use TedbowDrupalScripts\Traits\GitLabTrait;
 use TedbowDrupalScripts\Traits\SiteSetupTrait;
 
@@ -20,11 +21,13 @@ use TedbowDrupalScripts\Traits\SiteSetupTrait;
  * once per project+branch.
  *
  *   site:template build  --project=canvas --branch=1.x
+ *   site:template build  --project=drupal --branch=main   (core itself)
  *   site:template list
  *   site:template refresh canvas-1.x | --all
  */
 class SiteTemplate extends CommandBase
 {
+    use CoreSiteTrait;
     use GitLabTrait;
     use SiteSetupTrait;
 
@@ -38,7 +41,7 @@ class SiteTemplate extends CommandBase
         $this->setDescription('Build, list or refresh template sites used by site:clone');
         $this->addArgument('action', InputArgument::REQUIRED, 'build | list | refresh');
         $this->addArgument('name', InputArgument::OPTIONAL, 'Template name for refresh (e.g. canvas-1.x)');
-        $this->addOption('project', null, InputOption::VALUE_REQUIRED, 'Contrib project machine name (build)', 'canvas');
+        $this->addOption('project', null, InputOption::VALUE_REQUIRED, 'Contrib project machine name, or "drupal" for core itself (build)', 'canvas');
         $this->addOption('branch', null, InputOption::VALUE_REQUIRED, 'Module branch (build; default: project default branch)');
         $this->addOption('drupal-version', null, InputOption::VALUE_REQUIRED, 'Override Drupal version (build)');
         $this->addOption('modules', null, InputOption::VALUE_REQUIRED, 'Extra modules to require (build)');
@@ -84,6 +87,10 @@ class SiteTemplate extends CommandBase
             return self::FAILURE;
         }
 
+        if (ProjectConfig::isCore($project)) {
+            return $this->buildCore($name, $dir, $branch);
+        }
+
         $this->style->title("Building template $name");
         $args = [
             'command'     => 'site:setup',
@@ -108,6 +115,73 @@ class SiteTemplate extends CommandBase
         $this->style->success("Template ready: $dir");
         $this->style->info("Clone it per ticket with: do.php site:clone <site-dir> --issue-url=<url>");
         return self::SUCCESS;
+    }
+
+    /**
+     * Builds a Drupal core template: a full clone of the branch, installed.
+     */
+    private function buildCore(string $name, string $dir, string $branch): int
+    {
+        $this->style->title("Building core template $name");
+        try {
+            $this->cloneCoreRepo($dir, $branch);
+            $this->writeCoreGitExcludes($dir);
+            $this->style->section('Running composer install...');
+            $this->coreComposerInstall($dir);
+            $this->installCoreSite($dir, $name, "Template $name");
+        } catch (\RuntimeException $e) {
+            $this->style->error($e->getMessage());
+            return self::FAILURE;
+        }
+        $this->writeSiteMeta($dir, [
+            'role'           => 'template',
+            'template'       => $name,
+            'project'        => 'drupal',
+            'canonical_path' => 'project/drupal',
+            'branch'         => $branch,
+            'target_branch'  => $branch,
+            'drupal_version' => $branch,
+            'module_head'    => $this->gitHead($dir),
+            'installed'      => true,
+            'built_by'       => 'site:template',
+            'refreshed_at'   => date(DATE_ATOM),
+        ] + $this->coreSiteMeta($dir));
+        $this->style->success("Template ready: $dir");
+        $this->style->info('Clone it per issue with: do.php site:clone <site-dir> --issue-url=<url>');
+        return self::SUCCESS;
+    }
+
+    /**
+     * Fast-forwards a core template and reinstalls it.
+     */
+    private function refreshCore(string $name, string $dir, string $branch): void
+    {
+        if (!is_dir("$dir/.git")) {
+            throw new \RuntimeException("Core repo missing: $dir");
+        }
+        $this->style->title("Refreshing core template $name");
+        $before = $this->gitHead($dir);
+        $this->runLive(sprintf('git checkout %s', escapeshellarg($branch)), $dir);
+        $this->runLive('git pull --ff-only', $dir);
+        $after = $this->gitHead($dir);
+        $changed = $this->changedPaths($dir, $before);
+        $this->style->info(sprintf('%s → %s (%d files changed)', substr($before, 0, 10), substr($after, 0, 10), count($changed)));
+
+        $this->writeCoreGitExcludes($dir);
+        if (self::touchesCoreComposer($changed)) {
+            $this->style->section('Composer manifests changed — reinstalling...');
+            $this->coreComposerInstall($dir);
+        }
+        $this->installCoreSite($dir, $name, "Template $name");
+
+        $this->writeSiteMeta($dir, [
+            'role'         => 'template',
+            'template'     => $name,
+            'module_head'  => $after,
+            'refreshed_at' => date(DATE_ATOM),
+            'installed'    => true,
+        ] + $this->coreSiteMeta($dir));
+        $this->style->success("Template $name refreshed. Existing clones are unaffected.");
     }
 
     /**
@@ -186,6 +260,10 @@ class SiteTemplate extends CommandBase
         $branch = $meta['branch'] ?? null;
         if (!$project || !$branch) {
             throw new \RuntimeException("$dir has no usable .site-meta.json (project/branch missing)");
+        }
+        if (ProjectConfig::isCore($project)) {
+            $this->refreshCore($name, $dir, $branch);
+            return;
         }
         $canonicalPath = $meta['canonical_path'] ?? "project/$project";
         $moduleDir = "$dir/modules/contrib/$project";

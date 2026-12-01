@@ -7,6 +7,7 @@ use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use TedbowDrupalScripts\DevDepsDrift;
+use TedbowDrupalScripts\ProjectConfig;
 use TedbowDrupalScripts\SiteMeta;
 use TedbowDrupalScripts\Traits\GitLabTrait;
 use TedbowDrupalScripts\Traits\SiteSetupTrait;
@@ -107,6 +108,10 @@ class SiteSync extends CommandBase
         $drifted = 0;
         foreach ($siteDirs as $siteDir) {
             $project = SiteMeta::read($siteDir)['project'] ?? null;
+            if ($project && ProjectConfig::isCore($project)) {
+                // No module, so nothing can drift.
+                continue;
+            }
             $drift = $project ? DevDepsDrift::drift($siteDir, $project) : null;
             if ($drift) {
                 $drifted++;
@@ -135,6 +140,10 @@ class SiteSync extends CommandBase
     {
         $meta = SiteMeta::read($siteDir) ?? [];
         $project = $meta['project'] ?? null;
+        if ($project && ProjectConfig::isCore($project)) {
+            $this->style->success($this->siteLabel($siteDir) . ' is a core site: there are no module dev dependencies to sync. Run `composer install` with the PHP in .site-meta.json instead.');
+            return self::SUCCESS;
+        }
         $moduleDir = $this->moduleDir($siteDir);
         if (!$project || !$moduleDir) {
             $this->style->error("$siteDir has no usable .site-meta.json (project missing) or no module checkout.");

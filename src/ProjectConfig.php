@@ -12,6 +12,9 @@ namespace TedbowDrupalScripts;
 final class ProjectConfig
 {
     private const OVERRIDES = [
+        'drupal' => [
+            'default_branch' => 'main',
+        ],
         'canvas' => [
             'default_branch'     => '1.x',
             // 4-way composer install order (core-dev, deps, coder, phpstan).
@@ -25,6 +28,16 @@ final class ProjectConfig
             'npm_build'          => 'npm run build',
         ],
     ];
+
+    /**
+     * Drupal core itself is the project: the site directory is the checkout.
+     *
+     * @see \TedbowDrupalScripts\Traits\CoreSiteTrait
+     */
+    public static function isCore(string $project): bool
+    {
+        return $project === 'drupal';
+    }
 
     public static function overrides(string $project): array
     {
