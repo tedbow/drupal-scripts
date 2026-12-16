@@ -552,7 +552,7 @@ trait SiteSetupTrait
     }
 
     /**
-     * COMPOSER_ROOT_VERSION requires semver — "11.3.x" → "11.3.0".
+     * COMPOSER_ROOT_VERSION requires semver — "11.4.x" → "11.4.0".
      */
     protected static function composerRootVersion(string $drupalVersion): string
     {

@@ -152,7 +152,7 @@ class SiteSetup extends CommandBase
             }
         }
         if (!$drupalVersion) {
-            $drupalVersion = $this->style->ask('Could not detect DRUPAL_CORE from CI. Drupal core version (e.g. 11.3.x)');
+            $drupalVersion = $this->style->ask('Could not detect DRUPAL_CORE from CI. Drupal core version (e.g. 11.4.x)');
             if (!$drupalVersion) {
                 return self::FAILURE;
             }

@@ -233,7 +233,7 @@ class SiteClone extends CommandBase
         $this->style->info(sprintf('%d module files differ from the template.', count($changed)));
         if (self::touchesComposer($changed)) {
             if (!$drupalVersion) {
-                $drupalVersion = $this->detectDrupalVersion($canonicalPath, $targetBranch) ?? '11.3.x';
+                $drupalVersion = $this->detectDrupalVersion($canonicalPath, $targetBranch) ?? '11.4.x';
             }
             $this->style->section('composer.json changed — reinstalling module dev dependencies...');
             try {
