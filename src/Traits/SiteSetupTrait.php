@@ -492,8 +492,11 @@ trait SiteSetupTrait
             // re-resolves drupal/core from the locked packagist dist to the
             // core/ path repository, and uninstalling the dist package
             // deletes core/ (same reason as site:setup's extra modules).
+            // -w leaves root requirements such as drupal/core alone, but can
+            // move other locked packages: core-dev 11.4 locks
+            // webmozart/assert 2.x and league/openapi-psr7-validator needs 1.x.
             $this->runLive(sprintf(
-                'composer require %s --dev --no-interaction',
+                'composer require %s --dev --no-interaction -w',
                 implode(' ', $otherPackages)
             ), $siteDir, $env);
         }
